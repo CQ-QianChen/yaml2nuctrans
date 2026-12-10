@@ -8,6 +8,7 @@ import subprocess
 from yaml2nuctrans.config.ogs_sim_config import PointSource1D, LineSource1D, PointSource2D, LineSource2D, SurfaceSource2D, PointSource3D, LineSource3D, SurfaceSource3D, VolumeSource3D
 from yaml2nuctrans.primary_parameters.geometry import Units1D
 
+
 class CreateMesh1D:
     """Class to create a 1D mesh for simulation."""
 

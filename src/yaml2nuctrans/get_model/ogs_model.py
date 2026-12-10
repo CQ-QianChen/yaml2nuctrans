@@ -43,9 +43,7 @@ def _compute_discharge_results(
 
     Returns:
         dict: `{}` if `quantity_of_interests` requests none of
-        "discharged", "frac_discharged", "release_rate",
-        "total_discharged", "total_frac_discharged",
-        "total_release_rate"; otherwise the QoI dict to merge into
+        `ALL_DISCHARGE_QOIS`; otherwise the QoI dict to merge into
         `qoi_results`/`results`.
     """
     requested_qois = set(sim_config.quantity_of_interests)
@@ -93,6 +91,9 @@ def _compute_discharge_results(
         domain_zone=DOMAIN_ZONE,
         host_rock_zone=HOST_ROCK_ZONE,
         fields=tuple(requested_discharge_qois),
+        decay_chain=nuclide_database.nuclide_names,
+        decay=sim_config.process_options.decay,
+        fraction_type=sim_config.repository_discharge.fraction_type,
     )
 
 

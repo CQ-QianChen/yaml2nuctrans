@@ -110,18 +110,31 @@ class SourceConcentrationSpec:
 @dataclass
 class RepositoryDischarge:
     """Store repository/ewg discharge post-processing configuration,
-    used to compute the "discharged", "frac_discharged", "release_rate",
-    "total_discharged", "total_frac_discharged", and
-    "total_release_rate" quantities of interest.
+    used to compute the ewg-discharge quantities of interest.
 
     Attributes:
         host_rock (str | int | list[str | int]): One or more geological
             unit names and/or OGS medium IDs that make up the
             containment-providing rock zone (ewg), for example
             `["Claystone"]` or `[4, 5]`.
+        fraction_type (str): "mass_fraction" or "atom_fraction": whether
+            discharge fractions and rates are by mass or by atoms.
     """
 
     host_rock: str | int | list[str | int]
+    fraction_type: str = "mass_fraction"
+
+    def __post_init__(self):
+        # Imported locally to avoid a circular import
+        from yaml2nuctrans.post_processing.repository_discharge import (
+            FRACTION_TYPES,
+        )
+
+        if self.fraction_type not in FRACTION_TYPES:
+            raise ValueError(
+                f"`repository_discharge.fraction_type` must be one of "
+                f"{FRACTION_TYPES}, not '{self.fraction_type}'."
+            )
 
 
 @dataclass
@@ -396,9 +409,8 @@ class SimulationConfig:
         sim_setup (SimSetUp): Simulation setup configuration.
         repository_discharge (RepositoryDischarge | None): Zone and ewg
             discharge configuration, required only when
-            `quantity_of_interests` includes "discharged",
-            "frac_discharged", "release_rate", "total_discharged",
-            "total_frac_discharged", or "total_release_rate".
+            `quantity_of_interests` includes an ewg-discharge QoI
+            (`ALL_DISCHARGE_QOIS`).
     """
 
     project_name: str
@@ -470,7 +482,7 @@ class SimulationConfig:
                 dimension=3,
                 domain=mesh_data["domain"],
                 top=mesh_data["top"],
-                bottom=mesh_data["bottom["],
+                bottom=mesh_data["bottom"],
                 reactive_domain=mesh_data["reactive_domain"],
             )
 
@@ -513,6 +525,9 @@ class SimulationConfig:
         if repository_discharge_data is not None:
             repository_discharge = RepositoryDischarge(
                 host_rock=repository_discharge_data["host_rock"],
+                fraction_type=repository_discharge_data.get(
+                    "fraction_type", "mass_fraction"
+                ),
             )
 
         boundary_data = data["boundary_condition_nuclide"]

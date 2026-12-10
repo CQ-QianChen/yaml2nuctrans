@@ -200,17 +200,26 @@ def _add_process(
     """Add the ComponentTransport process and its variables."""
 
     advection = sim_config.process_options.advection
+    diffusion = sim_config.process_options.diffusion
     body_force = " ".join(["0"] * meshes.dimension)
 
     if advection:
         body_force = " ".join(["0"] * (meshes.dimension - 1) + [f"-{9.80665}"])
 
-    model.processes.set_process(
-        name="hc",
-        type="ComponentTransport",
-        integration_order="2",
-        specific_body_force=body_force,
-    )
+    process_kwargs = {
+        "name": "hc",
+        "type": "ComponentTransport",
+        "integration_order": "2",
+        "specific_body_force": body_force,
+    }
+
+    # if diffusion and not advection:
+    #     # Pure diffusion is a linear process: skip the nonlinear iteration
+    #     # and avoid rebuilding the linear solver every nonlinear iteration.
+    #     process_kwargs["linear"] = "true"
+    #     process_kwargs["linear_solver_compute_only_upon_timestep_change"] = "true"
+
+    model.processes.set_process(**process_kwargs)
 
     for process_variable in sim_config.process_variables:
         if process_variable == "concentration":

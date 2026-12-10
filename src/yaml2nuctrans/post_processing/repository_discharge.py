@@ -181,22 +181,31 @@ def _field_time_series(zone_label, times, values):
     return {(zone_label, t): [float(v)] for t, v in zip(times, values)}
 
 
-def _select_fields(
-    times, discharged, frac_discharged, release_rate, fields, zone_label
-):
-    """Build {field_name: {(zone_label, t): [value], ...}, ...}."""
-    available = {
-        "discharged": discharged,
-        "frac_discharged": frac_discharged,
-        "release_rate": release_rate,
-    }
+def _select_fields(times, available, fields, zone_label):
+    """Build {field_name: {(zone_label, t): [value], ...}, ...} for the
+    requested fields that are `available`."""
     return {
         field_name: _field_time_series(zone_label, times, available[field_name])
         for field_name in fields
+        if field_name in available
     }
 
 
+def _discharge_fields(discharged, discharged_weighted, times_years, inventory):
+    """Base fields of one discharged series (mol), whose fraction and rate
+    are `discharged_weighted` (g or mol) over `inventory` (same unit).
+    Only "discharged" without an inventory to normalize by."""
+    fields = {"discharged": discharged}
+    if inventory > 0.0:
+        fields |= {
+            "frac_discharged": discharged_weighted / inventory,
+            "release_rate": np.gradient(discharged_weighted, times_years) / inventory,
+        }
+    return fields
+
+
 BASE_DISCHARGE_FIELDS = ("discharged", "frac_discharged", "release_rate")
+FRACTION_TYPES = ("mass_fraction", "atom_fraction")
 
 
 def _split_fields(fields):
@@ -208,6 +217,15 @@ def _split_fields(fields):
         if f.removeprefix("total_") in BASE_DISCHARGE_FIELDS and f.startswith("total_")
     )
     return per_nuclide, total
+
+
+def _parents_in_chain(decay_chain):
+    """Map each member of a linear decay chain to the member it is
+    produced from: `{daughter: parent, ...}`. Empty without a chain."""
+    if decay_chain is None:
+        return {}
+    decay_chain = list(decay_chain)
+    return dict(zip(decay_chain[1:], decay_chain[:-1]))
 
 
 def compute_ewg_discharge(
@@ -222,6 +240,9 @@ def compute_ewg_discharge(
         "total_frac_discharged",
         "total_release_rate",
     ),
+    decay_chain=None,
+    decay=True,
+    fraction_type="mass_fraction",
 ):
     """Compute the cumulative discharge amount, fraction, and release
     rate from the ewg, for every decay-chain nuclide and for their sum,
@@ -239,79 +260,118 @@ def compute_ewg_discharge(
             rock zone's (ewg's) own substance amount over time.
         fields (list[str] | tuple[str]): Which QoIs to save into the
             results.
+        decay_chain (list[str] | tuple[str], optional): Nuclide names of
+            a linear decay chain, parent first
+        decay (bool): Whether the simulation includes radioactive decay.
+            If False, there is no decay loss and no ingrowth.
+        fraction_type (str): "mass_fraction" or "atom_fraction": whether
+            fractions and rates are by mass or by number of atoms.
 
     Returns:
         dict[str, dict[tuple, list[float]]]: {f"{nuclide_name}
         _{field_name}": {(host_rock_zone, t): [value], ...}, ...}, plus
         "total_{field_name}".
     """
+    if fraction_type not in FRACTION_TYPES:
+        raise ValueError(
+            f"`fraction_type` must be one of {FRACTION_TYPES}, not '{fraction_type}'."
+        )
+    by_mass = fraction_type == "mass_fraction"
     per_nuclide_fields, total_fields = _split_fields(fields)
+    #  get a {daughter: parent} map
+    parent_of = _parents_in_chain(decay_chain)
 
-    results = {}
-    total_discharged = None
-    total_n_ini_ref = 0.0
-    times = None
-    times_years = None
-
+    # Read every nuclide's host-rock series first: a daughter's ingrowth
+    # needs its parent's.
+    nuclides = {}
     for qoi_name, zone_series in substance_amounts.items():
         nuclide_name = qoi_name.removesuffix("_substance_amount")
         times = sorted({t for _, t in zone_series})
-        times_years = np.array(times) / SECONDS_PER_YEAR
+        nuclides[nuclide_name] = {
+            "times": times,
+            "times_years": np.array(times) / SECONDS_PER_YEAR,
+            "n_ini_ref": zone_series[(domain_zone, times[0])][0],
+            "host_rock_amount": np.array(
+                [zone_series[(host_rock_zone, t)][0] for t in times]
+            ),
+            "decay_constant_per_year": (
+                np.log(2) / rd.Nuclide(nuclide_name).half_life() * SECONDS_PER_YEAR
+                if decay
+                else 0.0
+            ),
+            # g/mol to count by mass, 1 to count atoms (mol)
+            "weight": rd.Nuclide(nuclide_name).atomic_mass if by_mass else 1.0,
+        }
 
-        n_ini_ref = zone_series[(domain_zone, times[0])][0]
-        if n_ini_ref == 0.0:
-            continue
+    # in g (mass_fraction) or mol (atom_fraction)
+    inventory = sum(n["weight"] * n["n_ini_ref"] for n in nuclides.values())
 
-        host_rock_amount = np.array(
-            [zone_series[(host_rock_zone, t)][0] for t in times]
-        )
-        decay_constant_per_year = (
-            np.log(2) / rd.Nuclide(nuclide_name).half_life() * SECONDS_PER_YEAR
-        )
+    results = {}
+    total_discharged = 0.0
+    total_discharged_weighted = 0.0
+    times = None
+    times_years = None
+
+    for nuclide_name, nuclide in nuclides.items():
+        times = nuclide["times"]
+        times_years = nuclide["times_years"]
+        host_rock_amount = nuclide["host_rock_amount"]
+
         # cumulative_decay_loss(t)
-        decay_loss_rate = decay_constant_per_year * host_rock_amount
+        decay_loss_rate = nuclide["decay_constant_per_year"] * host_rock_amount
         cumulative_decay_loss = cumulative_trapezoid(
             decay_loss_rate, times_years, initial=0.0
         )
 
-        # Integrates the mass-balance identity `dN/dt = -decay_constant * N(t) - release_rate_abs(t)`
-        # over [0, t] (`discharged(t) = N(0) - N(t) - cumulative_decay_loss(t)`)
+        # cumulative_ingrowth(t): produced by the parent's decay inside the host rock
+        cumulative_ingrowth = 0.0
+        parent_name = parent_of.get(nuclide_name)
+        if parent_name is not None:
+            if parent_name not in nuclides:
+                raise ValueError(
+                    f"`decay_chain` makes '{parent_name}' the parent of "
+                    f"'{nuclide_name}', but `substance_amounts` has no "
+                    f"'{parent_name}_substance_amount' entry."
+                )
+            parent = nuclides[parent_name]
+            ingrowth_rate = (
+                parent["decay_constant_per_year"] * parent["host_rock_amount"]
+            )
+            cumulative_ingrowth = cumulative_trapezoid(
+                ingrowth_rate, times_years, initial=0.0
+            )
+
+        # Integrates the mass-balance identity
+        # `dN/dt = -decay_constant * N(t) + ingrowth_rate(t) - release_rate_abs(t)`
+        # over [0, t] (`discharged(t) = N(0) - N(t) - cumulative_decay_loss(t) + cumulative_ingrowth(t)`)
         discharged = np.clip(
-            host_rock_amount[0] - host_rock_amount - cumulative_decay_loss,
+            host_rock_amount[0]
+            - host_rock_amount
+            - cumulative_decay_loss
+            + cumulative_ingrowth,
             DISCHARGE_FLOOR,
             None,
         )
-        frac_discharged = discharged / n_ini_ref
-        release_rate = np.gradient(discharged, times_years) / n_ini_ref
 
+        discharged_weighted = nuclide["weight"] * discharged
+
+        available = _discharge_fields(
+            discharged, discharged_weighted, times_years, inventory
+        )
         for field_name, series in _select_fields(
-            times,
-            discharged,
-            frac_discharged,
-            release_rate,
-            per_nuclide_fields,
-            host_rock_zone,
+            times, available, per_nuclide_fields, host_rock_zone
         ).items():
             results[f"{nuclide_name}_{field_name}"] = series
 
-        total_discharged = (
-            discharged if total_discharged is None else total_discharged + discharged
-        )
-        total_n_ini_ref += n_ini_ref
+        total_discharged = total_discharged + discharged
+        total_discharged_weighted = total_discharged_weighted + discharged_weighted
 
-    if total_fields and total_n_ini_ref > 0.0:
-        total_frac_discharged = total_discharged / total_n_ini_ref
-        total_release_rate = (
-            np.gradient(total_discharged, times_years) / total_n_ini_ref
+    if total_fields and nuclides:
+        available = _discharge_fields(
+            total_discharged, total_discharged_weighted, times_years, inventory
         )
-
         for field_name, series in _select_fields(
-            times,
-            total_discharged,
-            total_frac_discharged,
-            total_release_rate,
-            total_fields,
-            host_rock_zone,
+            times, available, total_fields, host_rock_zone
         ).items():
             results[f"total_{field_name}"] = series
 
