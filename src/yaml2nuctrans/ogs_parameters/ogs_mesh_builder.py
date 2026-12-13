@@ -80,7 +80,8 @@ class MeshBuilder:
                 units=units,
                 source=sim_config.source,
                 output_msh_path=output_directory,
-                **(mesh_params or {}),
+                # YAML values first; explicit `mesh_params` take precedence.
+                **{**sim_config.mesh_params, **(mesh_params or {})},
             )
             output_directory = "" # relative to the project file
         return MeshFiles1D(

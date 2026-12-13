@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -411,6 +411,8 @@ class SimulationConfig:
             discharge configuration, required only when
             `quantity_of_interests` includes an ewg-discharge QoI
             (`ALL_DISCHARGE_QOIS`).
+        mesh_params (dict): Optional mesh-size overrides (`dz_min`, `mz_min`)
+            read from the `create_meshes` YAML block.
     """
 
     project_name: str
@@ -429,6 +431,7 @@ class SimulationConfig:
     process_options: ProcessCoupling
     sim_setup: SimSetUp
     repository_discharge: RepositoryDischarge | None = None
+    mesh_params: dict = field(default_factory=dict)
 
     @classmethod
     def from_yaml(cls, filename):
@@ -453,6 +456,18 @@ class SimulationConfig:
 
         with filename.open(encoding="utf-8") as file:
             data = yaml.safe_load(file)
+
+        create_meshes_data = data["create_meshes"]
+        if isinstance(create_meshes_data, dict):
+            create_meshes_enabled = bool(create_meshes_data.get("enabled", True))
+            mesh_params_from_data = {
+                key: float(create_meshes_data[key])
+                for key in ("dz_min", "mz_min")
+                if create_meshes_data.get(key) is not None
+            }
+        else:
+            create_meshes_enabled = bool(create_meshes_data)
+            mesh_params_from_data = {}
 
         source_data = data["source"]
         mesh_dimension_from_data = int(data["mesh_dimension"])
@@ -589,7 +604,8 @@ class SimulationConfig:
             project_name=str(data["project_name"]),
             create_python_bc=bool(data["create_python_bc"]),
             python_bc_source_value=float(data["python_bc_source_value"]),
-            create_meshes=bool(data["create_meshes"]),
+            create_meshes=create_meshes_enabled,
+            mesh_params=mesh_params_from_data,
             mesh_dimension=mesh_dimension_from_data,
             meshes=meshes_from_data,
             quantity_of_interests=data["quantity_of_interests"],
