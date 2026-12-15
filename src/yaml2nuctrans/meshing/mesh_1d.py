@@ -23,7 +23,8 @@ class CreateMesh1D:
             source (PointSource1D | LineSource1D): The source definition.
 
         Returns:
-            source_start, source_end: starting and ending locations for the source.
+            source_start, source_end: The source's upper and lower edge (z
+            points up); both are `loc` for a point source.
         """
         if isinstance(source, PointSource1D):
             return source.loc, source.loc
@@ -52,7 +53,7 @@ class CreateMesh1D:
             points (np.array): 1D graded grid with fine spacing near source.
         """
 
-        # start from the source
+        # start from the source: up from its upper edge, down from its lower edge
         source_start, source_end = CreateMesh1D.get_source_location(source)
         units_interfaces = units.interfaces
 
@@ -112,8 +113,8 @@ class CreateMesh1D:
             loc (float): Location of the point node.
             control_start (float): Refinement transitions point near the start location of the source. If loc >=control_start, mesh size set to mz_max.
             control_end (float): Refinement transitions point near the end location of the source. If loc <=control_end, mesh size set to mz_max.
-            source_start (float): start location of the source.
-            source_end (float): end location of the source.
+            source_start (float): upper edge of the source.
+            source_end (float): lower edge of the source.
             mz_min (float, optional): Smallest mesh size. Defaults to 0.005.
             mz_max (float, optional): Largest mesh size. Defaults to 5.
 

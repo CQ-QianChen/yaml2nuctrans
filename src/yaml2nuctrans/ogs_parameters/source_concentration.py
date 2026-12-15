@@ -28,18 +28,19 @@ def porosity_at_source(units, source, medium_properties):
         ValueError: If the source zone does not fall entirely within one
             geological unit.
     """
-    source_start, source_end = CreateMesh1D.get_source_location(source)
-    vmin, vmax = sorted((source_start, source_end))
+    source_top, source_bottom = CreateMesh1D.get_source_location(source)
 
     sorted_interfaces = sorted(units.interfaces.items(), key=lambda kv: kv[1])
     names = [name for name, _ in sorted_interfaces]
     depths = [depth for _, depth in sorted_interfaces]
     unit_bounds = {names[i]: (depths[i], depths[i + 1]) for i in range(len(depths) - 1)}
 
-    unit_key = CreateMesh1D.find_unit(vmin=vmin, vmax=vmax, unit_bounds=unit_bounds)
+    unit_key = CreateMesh1D.find_unit(
+        vmin=source_bottom, vmax=source_top, unit_bounds=unit_bounds
+    )
     if unit_key is None:
         raise ValueError(
-            f"Source zone [{source_start}, {source_end}] does not fall "
+            f"Source zone [{source_bottom}, {source_top}] does not fall "
             "entirely within a single geological unit; cannot "
             "auto-detect its porosity. Set "
             "initial_condition_nuclide.source_concentration.porosity "
@@ -82,25 +83,26 @@ def compute_source_concentration(
     if inventory_mol == 0.0:
         return 0.0
 
-    source_start, source_end = CreateMesh1D.get_source_location(source)
-    source_length = source_end - source_start
+    # start_loc is the source's upper edge, end_loc its lower edge.
+    source_top, source_bottom = CreateMesh1D.get_source_location(source)
+    source_length = source_top - source_bottom
 
     if isinstance(mesh, (str, Path)):
         mesh = pv.read(str(mesh))
 
     coords = np.unique(np.round(mesh.points[:, axis_index], 9))
-    below = coords[coords < source_start]
-    above = coords[coords > source_end]
+    below = coords[coords < source_bottom]
+    above = coords[coords > source_top]
 
     if below.size == 0 or above.size == 0:
         raise ValueError(
             "Could not find a mesh node on both sides of the source "
-            f"zone [{source_start}, {source_end}] along axis {axis_index}. "
+            f"zone [{source_bottom}, {source_top}] along axis {axis_index}. "
             "The source must not reach the model boundary."
         )
 
-    dist_below = source_start - below.max()
-    dist_above = above.min() - source_end
+    dist_below = source_bottom - below.max()
+    dist_above = above.min() - source_top
 
     # an effective length that adds half of each neighboring element's length to the source zone's own length
     effective_length = source_length + 0.5 * dist_below + 0.5 * dist_above
@@ -139,11 +141,11 @@ def build_source_concentration_ic(
         axis_index=axis_index,
     )
 
-    source_start, source_end = CreateMesh1D.get_source_location(source)
+    source_top, source_bottom = CreateMesh1D.get_source_location(source)
     axis_name = AXIS_NAMES[axis_index]
 
     expression = (
-        f"if (({axis_name} >= {source_start}) and ({axis_name} <= {source_end})) "
+        f"if (({axis_name} >= {source_bottom}) and ({axis_name} <= {source_top})) "
         f"{concentration}; else 0.0;"
     )
 
