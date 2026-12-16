@@ -5,10 +5,11 @@ from tqdm import tqdm
 import argparse
 import os
 import sys
+import warnings
 
 from yaml2nuctrans.primary_parameters.rock_database import RockData
 from yaml2nuctrans.primary_parameters.nuclide_database import NuclideData
-from yaml2nuctrans.config.ogs_sim_config import SimulationConfig
+from yaml2nuctrans.config.ogs_sim_config import RefinementFactorWarning, SimulationConfig
 from yaml2nuctrans.primary_parameters.geometry import GeometryData, Units1D
 from yaml2nuctrans.ogs_parameters.medium_ids import MediumIds
 from yaml2nuctrans.ogs_parameters.medium_properties import MediumProperties
@@ -29,11 +30,57 @@ from yaml2nuctrans.post_processing.repository_discharge import (
     HOST_ROCK_ZONE,
 )
 from yaml2nuctrans.config.generate_ogs_prj import generate_ogsprj
+from yaml2nuctrans.convergence.run_refinement import refine_time_stepping, run_refinement
+from yaml2nuctrans.convergence.solver_log import solver_convergence_report
 from yaml2nuctrans.sampling.apply_sampled_data import (
     count_samples,
     load_sampled_data,
     apply_sample,
 )
+
+SOLVER_REPORT_NAME = "solver_convergence.txt"
+
+
+def _discretized(sim_config, proposal):
+    """Return (sim_config, mesh_params) for a run: the YAML's
+    discretization, or the proposed one of the discretization check."""
+    if proposal is None:
+        return sim_config, None
+    return (
+        refine_time_stepping(sim_config, proposal["time_refinement_factor"]),
+        proposal["mesh_params"],
+    )
+
+
+def _solver_report(output_dir, sim_config, name):
+    """(name, text, healthy) from `solver_convergence_report` of a run if
+    the YAML asks for it, else None."""
+    if not sim_config.convergence.print_solver_convergence:
+        return None
+    text, healthy = solver_convergence_report(
+        Path(output_dir) / "out.log",
+        max_iter_allowed=sim_config.sim_setup.non_linear_solver.max_iter,
+        name=name,
+    )
+    return name, text, healthy
+
+
+def _write_solver_reports(output_directory, reports):
+    """Write the runs' solver summaries to `solver_convergence.txt`."""
+    if not reports:
+        return
+    flagged = [name for name, _, healthy in reports if not healthy]
+    if flagged:
+        header = f"{len(reports)} run(s); check {len(flagged)}: {', '.join(flagged)}."
+    else:
+        header = (
+            f"{len(reports)} run(s), all finished with no rejected step, no step at the "
+            "iteration limit and no error line."
+        )
+    Path(output_directory).mkdir(parents=True, exist_ok=True)
+    (Path(output_directory) / SOLVER_REPORT_NAME).write_text(
+        header + "\n\n" + "\n\n".join(text for _, text, _ in reports) + "\n", encoding="utf-8"
+    )
 
 
 def _compute_discharge_results(
@@ -112,9 +159,14 @@ def _run_single_sample_worker(
     get_field_component_index,
     sort_by_index,
     keep_vtu=False,
+    proposal=None,
 ):
     """
-    Run one ensemble sample i
+    Run one ensemble sample i, with the YAML's discretization or the
+    discretization check's `proposal`.
+
+    Returns:
+        tuple: (QoI results, `_solver_report` of the run or None).
     """
 
     # load input data (per sample, so no pickling required)
@@ -128,7 +180,9 @@ def _run_single_sample_worker(
         sorption_data_folder=sorption_data_folder_path,
         nuclide_water_diffusivity_folder=nuclide_water_diffusivity_folder_path,
     )
-    sim_config = SimulationConfig.from_yaml(filename=model_config_path)
+    with warnings.catch_warnings():  # ogs_model has warned once already
+        warnings.simplefilter("ignore", RefinementFactorWarning)
+        sim_config = SimulationConfig.from_yaml(filename=model_config_path)
     geometry_database = GeometryData.from_folder(
         geometry_data_path=geometry_folder_path
     )
@@ -143,18 +197,22 @@ def _run_single_sample_worker(
     )
 
     # separate output folder per sample so results are not overwritten
-    sample_output_dir = str(Path(output_directory) / f"sample_{i:04d}")
+    sample_name = f"sample_{i:04d}"
+    sample_output_dir = str(Path(output_directory) / sample_name)
 
+    sim_config, mesh_params = _discretized(sim_config, proposal)
     model_for_run = generate_ogsprj(
         output_dir=sample_output_dir,
         geometry_database=geometry_database,
         rock_database=rock_database,
         nuclide_database=nuclide_database,
         sim_config=sim_config,
+        mesh_params=mesh_params,
     )
     model_for_run.run_model(
         logfile=Path(sample_output_dir) / "out.log", write_logs=True
     )
+    solver_report = _solver_report(sample_output_dir, sim_config, sample_name)
 
     # read QoI results for this sample
     qoi_results = read_sim_results(
@@ -178,7 +236,7 @@ def _run_single_sample_worker(
     if not keep_vtu:
         shutil.rmtree(sample_output_dir, ignore_errors=True)
 
-    return qoi_results
+    return qoi_results, solver_report
 
 
 def ogs_model(
@@ -218,20 +276,50 @@ def ogs_model(
         geometry_data_path=geometry_folder_path
     )
 
+    if run_mode not in ("single", "ensemble"):
+        raise ValueError(f"Invalid run mode: {run_mode}. Must be 'single' or 'ensemble'.")
+
+    # Discretization check on the stiffest case (ensemble) or the nominal
+    # values (single run), before the model runs.
+    settings = sim_config.convergence
+    proposal = None
+    if settings.check_discretization or settings.use_proposed_discretization:
+        check = run_refinement(
+            output_directory=output_directory,
+            rock_data_folder_path=rock_data_folder_path,
+            site_folder_path=site_folder_path,
+            geometry_folder_path=geometry_folder_path,
+            emitted_energy_folder_path=emitted_energy_folder_path,
+            species_type_folder_path=species_type_folder_path,
+            sorption_data_folder_path=sorption_data_folder_path,
+            nuclide_water_diffusivity_folder_path=nuclide_water_diffusivity_folder_path,
+            model_config_path=model_config_path,
+            sampled_data_file_path=(
+                sampled_data_file_path if run_mode == "ensemble" else None
+            ),
+            keep_vtu=keep_vtu,
+        )
+        if settings.use_proposed_discretization:
+            proposal = check["proposal"]
+
     if run_mode == "single":
         # run ogs simulation
         output_dir = str(Path(output_directory) / "single_best_estimate")
+        run_config, mesh_params = _discretized(sim_config, proposal)
         model_for_run = generate_ogsprj(
             output_dir=output_dir,
             geometry_database=geometry_database,
             rock_database=rock_database,
             nuclide_database=nuclide_database,
-            sim_config=sim_config,
+            sim_config=run_config,
+            mesh_params=mesh_params,
         )
         model_for_run.run_model(logfile=Path(output_dir) / "out.log", write_logs=True)
+        solver_report = _solver_report(output_dir, run_config, "single_best_estimate")
+        _write_solver_reports(output_directory, [solver_report] if solver_report else [])
         results = read_sim_results(
             output_dir,
-            sim_config,
+            run_config,
             nuclide_database,
             get_field_component_index,
             sort_by_index,
@@ -239,7 +327,7 @@ def ogs_model(
         results.update(
             _compute_discharge_results(
                 output_dir,
-                sim_config,
+                run_config,
                 rock_database,
                 geometry_database,
                 nuclide_database,
@@ -249,98 +337,52 @@ def ogs_model(
             shutil.rmtree(output_dir, ignore_errors=True)
         return sort_results(results, get_field_component_index, sort_by_index)
 
-    elif run_mode == "ensemble":
-        # load samples
-        sampled_data = load_sampled_data(sampled_data_file_path)
-        uncertain_parameters = sampled_data["uncertain_parameters"]
-        n_samples = count_samples(uncertain_parameters)
+    # load samples
+    sampled_data = load_sampled_data(sampled_data_file_path)
+    uncertain_parameters = sampled_data["uncertain_parameters"]
+    n_samples = count_samples(uncertain_parameters)
 
-        all_run_results = build_result_template(sim_config, nuclide_database)
+    all_run_results = build_result_template(sim_config, nuclide_database)
 
-        if parallel:
-            # parallel ensemble run
-            results_gen = Parallel(n_jobs=n_jobs, return_as="generator")(
-                delayed(_run_single_sample_worker)(
-                    i,
-                    output_directory,
-                    rock_data_folder_path,
-                    site_folder_path,
-                    geometry_folder_path,
-                    emitted_energy_folder_path,
-                    species_type_folder_path,
-                    sorption_data_folder_path,
-                    nuclide_water_diffusivity_folder_path,
-                    model_config_path,
-                    uncertain_parameters,
-                    get_field_component_index,
-                    sort_by_index,
-                    keep_vtu,
-                )
-                for i in range(n_samples)
-            )
-
-            # wrap result generator with tqdm to track completed samples
-            for i, qoi_results in enumerate(
-                tqdm(results_gen, total=n_samples, desc="OGS samples", unit="sample")
-            ):
-                all_run_results = merge_sample_results(
-                    all_run_results, qoi_results, sample_index=i
-                )
-
-        else:
-            # sequential ensemble run
-            for i in tqdm(range(n_samples), desc="OGS samples", unit="sample"):
-                apply_sample(
-                    i=i,
-                    uncertain_parameters=uncertain_parameters,
-                    geometry_database=geometry_database,
-                    rock_database=rock_database,
-                    nuclide_database=nuclide_database,
-                )
-
-                sample_output_dir = str(Path(output_directory) / f"sample_{i:04d}")
-
-                model_for_run = generate_ogsprj(
-                    output_dir=sample_output_dir,
-                    geometry_database=geometry_database,
-                    rock_database=rock_database,
-                    nuclide_database=nuclide_database,
-                    sim_config=sim_config,
-                )
-                model_for_run.run_model(
-                    logfile=Path(sample_output_dir) / "out.log", write_logs=True
-                )
-
-                qoi_results = read_sim_results(
-                    sample_output_dir,
-                    sim_config,
-                    nuclide_database,
-                    get_field_component_index,
-                    sort_by_index,
-                )
-                qoi_results.update(
-                    _compute_discharge_results(
-                        sample_output_dir,
-                        sim_config,
-                        rock_database,
-                        geometry_database,
-                        nuclide_database,
-                    )
-                )
-                all_run_results = merge_sample_results(
-                    all_run_results, qoi_results, sample_index=i
-                )
-
-                # delete the sample's output folder
-                if not keep_vtu:
-                    shutil.rmtree(sample_output_dir, ignore_errors=True)
-
-        return sort_results(all_run_results, get_field_component_index, sort_by_index)
-
-    else:
-        raise ValueError(
-            f"Invalid run mode: {sim_config.run.get('mode')}. Must be 'single' or 'ensemble'."
+    worker_args = (
+        output_directory,
+        rock_data_folder_path,
+        site_folder_path,
+        geometry_folder_path,
+        emitted_energy_folder_path,
+        species_type_folder_path,
+        sorption_data_folder_path,
+        nuclide_water_diffusivity_folder_path,
+        model_config_path,
+        uncertain_parameters,
+        get_field_component_index,
+        sort_by_index,
+        keep_vtu,
+        proposal,
+    )
+    if parallel:
+        # parallel ensemble run
+        runs = Parallel(n_jobs=n_jobs, return_as="generator")(
+            delayed(_run_single_sample_worker)(i, *worker_args) for i in range(n_samples)
         )
+    else:
+        # sequential ensemble run; each sample loads its own inputs, so no
+        # sample sees values another one filled in
+        runs = (_run_single_sample_worker(i, *worker_args) for i in range(n_samples))
+
+    # wrap the runs with tqdm to track completed samples
+    solver_reports = []
+    for i, (qoi_results, solver_report) in enumerate(
+        tqdm(runs, total=n_samples, desc="OGS samples", unit="sample")
+    ):
+        all_run_results = merge_sample_results(
+            all_run_results, qoi_results, sample_index=i
+        )
+        if solver_report:
+            solver_reports.append(solver_report)
+    _write_solver_reports(output_directory, solver_reports)
+
+    return sort_results(all_run_results, get_field_component_index, sort_by_index)
 
 
 def parse_args():

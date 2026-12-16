@@ -1,3 +1,4 @@
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,14 +26,26 @@ class LineSource1D:
     """Store source geometry and location information.
 
     Attributes:
-        source_type (str): Source geometry type, for example "point".
-        start_loc (float): Start coordinate of the source interval.
-        end_loc (float): End coordinate of the source interval.
+        source_type (str): Source geometry type, for example "line".
+        start_loc (float): Upper edge of the source interval (the larger
+            z; z points up).
+        end_loc (float): Lower edge of the source interval.
+
+    Raises:
+        ValueError: If start_loc < end_loc.
     """
 
     source_type: str
     start_loc: Coordinate1D
     end_loc: Coordinate1D
+
+    def __post_init__(self):
+        if self.start_loc < self.end_loc:
+            raise ValueError(
+                f"source.start_loc ({self.start_loc}) is below source.end_loc "
+                f"({self.end_loc}): start_loc is the upper edge of the line source "
+                "and end_loc the lower one (z points up), so start_loc >= end_loc."
+            )
 
 
 @dataclass
@@ -238,6 +251,37 @@ class ProcessCoupling:
     sorption: bool
 
 
+def _same_lengths(where, **lists):
+    """Raise unless the lists, which go together entry by entry, have the
+    same length; a list left out of the YAML takes its default, which may
+    not fit one the YAML gives."""
+    lengths = {key: len(values) for key, values in lists.items()}
+    if len(set(lengths.values())) > 1:
+        raise ValueError(
+            f"{where}: {', '.join(lengths)} go together entry by entry, so they need "
+            f"the same length, got {lengths}. A key left out of the YAML takes its "
+            "default, so give these together."
+        )
+
+
+def _given(data, **fields):
+    """Keyword arguments for the fields whose YAML key `data` has, given as
+    `field=(yaml_key, convert)`; the others keep their defaults."""
+    return {name: convert(data[key]) for name, (key, convert) in fields.items() if key in data}
+
+
+def _floats(values):
+    return [float(value) for value in values]
+
+
+def _ints(values):
+    return [int(value) for value in values]
+
+
+# The defaults below are the values every YAML in this repository uses; a
+# key left out of the YAML's `sim_setup` block, or the whole block, takes them.
+
+
 @dataclass
 class ProcessSettings:
     """Store OGS process and nonlinear-solution settings.
@@ -246,16 +290,16 @@ class ProcessSettings:
         nonlinear_solver_name (str): Name of the nonlinear solver.
         convergence_type (str): OGS nonlinear convergence criterion.
         norm_type (str): Norm used for convergence checks.
-        relative_tolerances (list[float]): Relative tolerances, one per
-            process variable.
+        relative_tolerances (list[float] | None): Relative tolerances, one per
+            process variable; None for 1e-16 each.
         time_discretization (str): Time-discretization scheme.
     """
 
-    nonlinear_solver_name: str
-    convergence_type: str
-    norm_type: str
-    relative_tolerances: list[float]
-    time_discretization: str
+    nonlinear_solver_name: str = "basic_picard"
+    convergence_type: str = "PerComponentDeltaX"
+    norm_type: str = "NORM2"
+    relative_tolerances: list[float] | None = None
+    time_discretization: str = "BackwardEuler"
 
 
 @dataclass
@@ -265,16 +309,26 @@ class FixedTimeStepping:
     Attributes:
         time_stepping_type (str): OGS time-stepping type.
         t_initial (float): Initial simulation time in seconds.
-        t_end (float): End simulation time in seconds.
-        time_steps (list[float]): Time-step sizes in seconds.
+        t_end (float): End simulation time in seconds; 1e6 yr by default.
+        time_steps (list[float]): Time-step sizes in seconds; 1, 10, 100,
+            1000 and 10000 yr by default.
         repeats (list[int]): Number of repeats for each time-step size.
     """
 
-    time_stepping_type: str
-    t_initial: float
-    t_end: float
-    time_steps: list[float]
-    repeats: list[int]
+    time_stepping_type: str = "FixedTimeStepping"
+    t_initial: float = 0.0
+    t_end: float = 31557600000000.0
+    time_steps: list[float] = field(
+        default_factory=lambda: [31557600.0, 315576000.0, 3155760000.0, 31557600000.0, 315576000000.0]
+    )
+    repeats: list[int] = field(default_factory=lambda: [100, 90, 90, 90, 90])
+
+    def __post_init__(self):
+        _same_lengths(
+            "sim_setup.timeloop.processes.time_stepping",
+            time_step=self.time_steps,
+            repeat=self.repeats,
+        )
 
 
 @dataclass
@@ -311,8 +365,13 @@ class OutputSettings:
         each_steps (list[int]): Output interval in time steps.
     """
 
-    repeats: list[int]
-    each_steps: list[int]
+    repeats: list[int] = field(default_factory=lambda: [10, 9, 9, 9, 9])
+    each_steps: list[int] = field(default_factory=lambda: [10, 10, 10, 10, 10])
+
+    def __post_init__(self):
+        _same_lengths(
+            "sim_setup.timeloop.output", repeat=self.repeats, each_steps=self.each_steps
+        )
 
 
 @dataclass
@@ -326,33 +385,36 @@ class NonLinearSolver:
         linear_solver (str): Name of the associated linear solver.
     """
 
-    name: str
-    solver_type: str
-    max_iter: int
-    linear_solver: str
+    name: str = "basic_picard"
+    solver_type: str = "Picard"
+    max_iter: int = 10
+    linear_solver: str = "general_linear_solver"
 
 
 @dataclass
 class LinearSolver:
-    """Store one linear solver configuration.
+    """Store the linear solvers, one list entry per backend.
 
     Attributes:
-        name (str): Linear solver name.
-        kind (str): Linear solver backend, for example "lis".
-        prefix (str or None): Backend-specific options prefix.
-        solver_type (str): Algorithm, for example "cg" or "SparseLU".
-        precon_type (str): Preconditioner type.
-        max_iteration_step (int): Maximum linear iterations.
-        error_tolerance (float): Linear-solver tolerance.
+        name (list[str]): Linear solver names.
+        kind (list[str]): Backends, for example "lis".
+        prefix (list[str | None]): Backend-specific options prefixes.
+        solver_type (list[str]): Algorithms, for example "cg" or "SparseLU".
+        precon_type (list[str]): Preconditioner types.
+        max_iteration_step (list[int]): Maximum linear iterations.
+        error_tolerance (list[float]): Linear-solver tolerances.
     """
 
-    name: list[str]
-    kind: list[str]
-    prefix: list[str]
-    solver_type: list[str]
-    precon_type: list[str]
-    max_iteration_step: list[str]
-    error_tolerance: list[float]
+    name: list[str] = field(default_factory=lambda: ["general_linear_solver"] * 3)
+    kind: list[str] = field(default_factory=lambda: ["lis", "eigen", "petsc"])
+    prefix: list[str | None] = field(default_factory=lambda: [None, None, "hc"])
+    solver_type: list[str] = field(default_factory=lambda: ["cg", "SparseLU", "bcgs"])
+    precon_type: list[str] = field(default_factory=lambda: ["jacobi", "ILUT", "bjacobi"])
+    max_iteration_step: list[int] = field(default_factory=lambda: [20000, 10000, 20000])
+    error_tolerance: list[float] = field(default_factory=lambda: [1e-16, 1e-14, 1e-8])
+
+    def __post_init__(self):
+        _same_lengths("sim_setup.linear_solver", **vars(self))
 
 
 @dataclass
@@ -361,13 +423,127 @@ class TimeLoop:
 
     Attributes:
         processes (ProcessSettings): OGS process settings.
-        time_stepping (FixedTimeStepping): Fixed time-stepping setup.
+        time_stepping (FixedTimeStepping | IterationNumberBasedTimeStepping):
+            Time-stepping setup.
         output (OutputSettings): Output scheduling settings.
     """
 
-    processes: ProcessSettings
-    time_stepping: FixedTimeStepping
-    output: OutputSettings
+    processes: ProcessSettings = field(default_factory=ProcessSettings)
+    time_stepping: FixedTimeStepping | IterationNumberBasedTimeStepping = field(
+        default_factory=FixedTimeStepping
+    )
+    output: OutputSettings = field(default_factory=OutputSettings)
+
+
+@dataclass
+class ConvergenceSettings:
+    """Store the discretization-check and solver-report options of the
+    `convergence` YAML block. Reports go to the model's output directory.
+
+    Attributes:
+        check_discretization (bool): Before the model runs, refine the
+            mesh and the time steps on the stiffest case and write the
+            errors and the proposed discretization (the coarsest one
+            within `relative_discretization_tolerance`) to
+            `discretization_check.txt`.
+        use_proposed_discretization (bool): Run the model with the
+            proposed discretization; runs the check even if
+            `check_discretization` is false.
+        print_solver_convergence (bool): Write each run's nonlinear-solver
+            summary to `solver_convergence.txt`.
+        relative_discretization_tolerance (float): Largest acceptable
+            estimated discretization error of each refinement study (mesh,
+            time steps), as the relative L2 error of the concentration
+            profile at the comparison time.
+        mesh_refinement_factors (list[int]): Divisors of the mesh sizes,
+            starting at 1 (the YAML's mesh); empty to skip the mesh study.
+        time_refinement_factors (list[int]): Divisors of the time steps,
+            starting at 1 (the YAML's steps); empty to skip the time study.
+        comparison_time_years (float | None): Comparison time, in years;
+            None for t_end.
+    """
+
+    check_discretization: bool = False
+    use_proposed_discretization: bool = False
+    print_solver_convergence: bool = False
+    relative_discretization_tolerance: float = 0.01
+    mesh_refinement_factors: list[int] = field(default_factory=lambda: [1, 2, 4, 8])
+    time_refinement_factors: list[int] = field(default_factory=lambda: [1, 2, 4, 8])
+    comparison_time_years: float | None = None
+
+    def __post_init__(self):
+        for name in (
+            "check_discretization", "use_proposed_discretization", "print_solver_convergence"
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(
+                    f"convergence.{name} must be true or false, got {getattr(self, name)!r}."
+                )
+        # float(): PyYAML reads 1e-2 (no decimal point) as a string.
+        tolerance = float(self.relative_discretization_tolerance)
+        if not tolerance > 0:
+            raise ValueError(
+                f"convergence.relative_discretization_tolerance must be > 0, got {tolerance}."
+            )
+        self.relative_discretization_tolerance = tolerance
+        if self.comparison_time_years is not None:
+            self.comparison_time_years = float(self.comparison_time_years)
+        for name in ("mesh_refinement_factors", "time_refinement_factors"):
+            factors = list(getattr(self, name) or [])
+            whole = all(float(factor).is_integer() for factor in factors)
+            if factors and not (
+                whole
+                and len(factors) >= 2
+                and factors[0] == 1
+                and all(a < b for a, b in zip(factors, factors[1:]))
+            ):
+                raise ValueError(
+                    f"convergence.{name} must be increasing whole numbers starting "
+                    f"at 1, such as [1, 2, 4, 8], or empty to skip; got {factors}."
+                )
+            setattr(self, name, [int(factor) for factor in factors])
+        if self.check_discretization or self.use_proposed_discretization:
+            for name in ("mesh_refinement_factors", "time_refinement_factors"):
+                message = _shared_ratio_warning(name, getattr(self, name))
+                if message:
+                    warnings.warn(message, RefinementFactorWarning)
+
+
+class RefinementFactorWarning(UserWarning):
+    """Refinement factors that do not share one ratio."""
+
+
+def _shared_ratio_warning(name, factors):
+    """Warning message if the refinement factors do not share one ratio.
+
+    The observed order p comes from three runs refined by the same ratio:
+    the error estimate takes it from the three finest, and the report checks
+    that it has settled with the two finest triples.
+
+    Returns:
+        str | None: The message, or None if every factor is the previous
+        one times the same ratio (two factors or none always are).
+    """
+    if all(b * b == a * c for a, b, c in zip(factors, factors[1:], factors[2:])):
+        return None
+    ratios = ", ".join(f"{b / a:.3g}" for a, b in zip(factors, factors[1:]))
+    a, b, c = factors[-3:]
+    if b * b == a * c:
+        consequence = (
+            f"p comes from the {a}-{b}-{c} runs only, and the report cannot check "
+            "that it has settled, which needs the two finest triples."
+        )
+    else:
+        consequence = (
+            "the three finest runs give no p, so the estimated errors fall back to "
+            "the difference to the finest run, which underestimates them."
+        )
+    return (
+        f"convergence.{name} {factors} do not share one ratio (ratios {ratios}). "
+        "The error estimate uses the observed order p of runs refined by the same "
+        f"ratio: with these factors, {consequence} Use one ratio, such as "
+        "[1, 2, 4, 8] or [1, 3, 9]."
+    )
 
 
 @dataclass
@@ -380,9 +556,9 @@ class SimSetUp:
         linear_solvers (LinearSolver): Available linear solvers.
     """
 
-    timeloop: TimeLoop
-    non_linear_solver: NonLinearSolver
-    linear_solvers: LinearSolver
+    timeloop: TimeLoop = field(default_factory=TimeLoop)
+    non_linear_solver: NonLinearSolver = field(default_factory=NonLinearSolver)
+    linear_solvers: LinearSolver = field(default_factory=LinearSolver)
 
 
 @dataclass
@@ -411,8 +587,11 @@ class SimulationConfig:
             discharge configuration, required only when
             `quantity_of_interests` includes an ewg-discharge QoI
             (`ALL_DISCHARGE_QOIS`).
-        mesh_params (dict): Optional mesh-size overrides (`dz_min`, `mz_min`)
-            read from the `create_meshes` YAML block.
+        mesh_params (dict): Optional mesh-size overrides (`dz_min`,
+            `dz_max`, `mz_min`, `mz_max`) read from the `create_meshes`
+            YAML block.
+        convergence (ConvergenceSettings): Discretization check and
+            solver-report options; all off without a `convergence` block.
     """
 
     project_name: str
@@ -429,13 +608,18 @@ class SimulationConfig:
     boundary_condition_nuclide: NuclideBoundaryCondition
     pressure_setup: PressureSetup
     process_options: ProcessCoupling
-    sim_setup: SimSetUp
+    sim_setup: SimSetUp = field(default_factory=SimSetUp)
     repository_discharge: RepositoryDischarge | None = None
     mesh_params: dict = field(default_factory=dict)
+    convergence: ConvergenceSettings = field(default_factory=ConvergenceSettings)
 
     @classmethod
     def from_yaml(cls, filename):
         """Create simulation configuration from a YAML file.
+
+        A `sim_setup` block left out, or any key left out of it, takes the
+        default of its dataclass field (`ProcessSettings`, `FixedTimeStepping`,
+        `OutputSettings`, `NonLinearSolver`, `LinearSolver`).
 
         Args:
             filename (str or pathlib.Path): Configuration YAML path.
@@ -462,7 +646,7 @@ class SimulationConfig:
             create_meshes_enabled = bool(create_meshes_data.get("enabled", True))
             mesh_params_from_data = {
                 key: float(create_meshes_data[key])
-                for key in ("dz_min", "mz_min")
+                for key in ("dz_min", "dz_max", "mz_min", "mz_max")
                 if create_meshes_data.get(key) is not None
             }
         else:
@@ -547,57 +731,84 @@ class SimulationConfig:
 
         boundary_data = data["boundary_condition_nuclide"]
         pressure_data = data["pressure_setup"]
-        timeloop_data = data["sim_setup"]["timeloop"]
-        process_data = timeloop_data["processes"]
-
-        number_of_nuclide = (
-            len(source_concentration_spec.inventory_mol)
-            if source_concentration_spec is not None
-            else len(initial_values)
-        )
-        if "relative_tol" not in process_data:
-            process_data_relative_tol = [1e-16] * (number_of_nuclide + 1)
+        sim_setup_data = data.get("sim_setup") or {}
+        timeloop_data = sim_setup_data.get("timeloop") or {}
+        process_data = timeloop_data.get("processes") or {}
+        stepping_data = process_data.get("time_stepping") or {}
+        stepping_type = stepping_data.get("type", "FixedTimeStepping")
+        stepping_common = {
+            "time_stepping_type": ("type", str),
+            "t_initial": ("t_initial", float),
+            "t_end": ("t_end", float),
+        }
+        if stepping_type == "FixedTimeStepping":
+            time_stepping = FixedTimeStepping(
+                **_given(
+                    stepping_data,
+                    **stepping_common,
+                    time_steps=("time_step", _floats),
+                    repeats=("repeat", _ints),
+                )
+            )
+        elif stepping_type == "IterationNumberBasedTimeStepping":
+            time_stepping = IterationNumberBasedTimeStepping(
+                **_given(
+                    stepping_data,
+                    **stepping_common,
+                    initial_dt=("initial_dt", int),
+                    minimum_dt=("minimum_dt", int),
+                    maximum_dt=("maximum_dt", int),
+                    number_iterations=("number_iterations", _ints),
+                    multiplier=("multiplier", _floats),
+                )
+            )
         else:
-            process_data_relative_tol = [
-                float(value) for value in process_data["relative_tol"]
-            ]
-
-        time_stepping_data = process_data["time_stepping"]
-
-        if time_stepping_data["type"] == "FixedTimeStepping":
-            time_stepping_data_resolved = FixedTimeStepping(
-                time_stepping_type=time_stepping_data["type"],
-                t_initial=float(time_stepping_data["t_initial"]),
-                t_end=float(time_stepping_data["t_end"]),
-                time_steps=[float(value) for value in time_stepping_data["time_step"]],
-                repeats=[int(value) for value in time_stepping_data["repeat"]],
+            raise NotImplementedError(
+                f"Time-stepping type '{stepping_type}' is not supported; expected "
+                "'FixedTimeStepping' or 'IterationNumberBasedTimeStepping'."
             )
-        if time_stepping_data["type"] == "IterationNumberBasedTimeStepping":
-            time_stepping_data_resolved = IterationNumberBasedTimeStepping(
-                time_stepping_type=time_stepping_data["type"],
-                t_initial=float(time_stepping_data["t_initial"]),
-                t_end=float(time_stepping_data["t_end"]),
-                initial_dt=int(time_stepping_data["initial_dt"]),
-                minimum_dt=int(time_stepping_data["minimum_dt"]),
-                maximum_dt=int(time_stepping_data["maximum_dt"]),
-                number_iterations=[
-                    int(value) for value in time_stepping_data["number_iterations"]
-                ],
-                multiplier=[float(value) for value in time_stepping_data["multiplier"]],
-            )
-
-        output_data = timeloop_data["output"]
-        nonlinear_data = data["sim_setup"]["non_linear_solver"]
-        linear_data = data["sim_setup"]["linear_solver"]
-
-        linear_solvers = LinearSolver(
-            name=linear_data["name"],
-            kind=linear_data["kind"],
-            prefix=linear_data["prefix"],
-            solver_type=linear_data["solver_type"],
-            precon_type=linear_data["precon_type"],
-            max_iteration_step=linear_data["max_iteration_step"],
-            error_tolerance=linear_data["error_tolerance"],
+        sim_setup = SimSetUp(
+            timeloop=TimeLoop(
+                processes=ProcessSettings(
+                    **_given(
+                        process_data,
+                        nonlinear_solver_name=("nonlinear_solver_name", str),
+                        convergence_type=("convergence_type", str),
+                        norm_type=("norm_type", str),
+                        relative_tolerances=("relative_tol", _floats),
+                        time_discretization=("time_discretization", str),
+                    )
+                ),
+                time_stepping=time_stepping,
+                output=OutputSettings(
+                    **_given(
+                        timeloop_data.get("output") or {},
+                        repeats=("repeat", _ints),
+                        each_steps=("each_steps", _ints),
+                    )
+                ),
+            ),
+            non_linear_solver=NonLinearSolver(
+                **_given(
+                    sim_setup_data.get("non_linear_solver") or {},
+                    name=("name", str),
+                    solver_type=("type", str),
+                    max_iter=("max_iter", int),
+                    linear_solver=("linear_solver", str),
+                )
+            ),
+            linear_solvers=LinearSolver(
+                **_given(
+                    sim_setup_data.get("linear_solver") or {},
+                    name=("name", list),
+                    kind=("kind", list),
+                    prefix=("prefix", list),
+                    solver_type=("solver_type", list),
+                    precon_type=("precon_type", list),
+                    max_iteration_step=("max_iteration_step", _ints),
+                    error_tolerance=("error_tolerance", _floats),
+                )
+            ),
         )
 
         return cls(
@@ -633,28 +844,7 @@ class SimulationConfig:
                 advection=bool(data["advection"]),
                 sorption=bool(data["sorption"]),
             ),
-            sim_setup=SimSetUp(
-                timeloop=TimeLoop(
-                    processes=ProcessSettings(
-                        nonlinear_solver_name=process_data["nonlinear_solver_name"],
-                        convergence_type=process_data["convergence_type"],
-                        norm_type=process_data["norm_type"],
-                        relative_tolerances=process_data_relative_tol,
-                        time_discretization=process_data["time_discretization"],
-                    ),
-                    time_stepping=time_stepping_data_resolved,
-                    output=OutputSettings(
-                        repeats=[int(value) for value in output_data["repeat"]],
-                        each_steps=[int(value) for value in output_data["each_steps"]],
-                    ),
-                ),
-                non_linear_solver=NonLinearSolver(
-                    name=nonlinear_data["name"],
-                    solver_type=nonlinear_data["type"],
-                    max_iter=int(nonlinear_data["max_iter"]),
-                    linear_solver=nonlinear_data["linear_solver"],
-                ),
-                linear_solvers=linear_solvers,
-            ),
+            sim_setup=sim_setup,
             repository_discharge=repository_discharge,
+            convergence=ConvergenceSettings(**(data.get("convergence") or {})),
         )

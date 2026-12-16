@@ -483,9 +483,10 @@ def ensemble_profile_at_time(
     source_loc: float = 0.0,
     common_grid_points: int = 200,
 ) -> tuple:
-    """Build an ensemble mean/min/max distance profile at one output time.
-    Used when the rock unit's thickness is itself an uncertain parameter),
-    samples do not share a common set of node distances.
+    """Build an ensemble mean/min/max profile at one output time, against
+    the position relative to the source, z - source_loc (negative below
+    it). Used because samples whose rock interfaces are uncertain do not
+    share a common set of nodes.
 
     Args:
         nuclide_results (dict): `{(z, t): [value, ...]}` for one QoI, one
@@ -494,52 +495,49 @@ def ensemble_profile_at_time(
             by `load_results_from_hdf5`.
         target_time_s (float): Desired simulation time, in seconds; the
             closest available output time is used.
-        source_loc (float): Source location, in meters, used to convert
-            node coordinates `z` into distance from the source.
-        common_grid_points (int): Number of points on the shared distance
+        source_loc (float): z of the source, in meters; 0 gives the
+            profile against z itself.
+        common_grid_points (int): Number of points on the shared position
             grid the ensemble statistics are computed on.
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, int]: The
-        common distance grid, and the per-point ensemble mean, min, and
-        max concentration on it, followed by the actual output time used
-        (in seconds) and the ensemble size.
+        common position grid, spanning the part of the column every sample
+        covers, and the per-point ensemble mean, min, and max concentration
+        on it, followed by the actual output time used (in seconds) and the
+        ensemble size.
     """
     available_times = sorted({t for (_, t) in nuclide_results})
     actual_time_s = min(available_times, key=lambda t: abs(t - target_time_s))
 
-    # groups each sample's own (non-`None`) entries back into its own distance-sorted profile
+    # one profile per sample: its own (non-`None`) (position, value) pairs
     n_samples = len(next(iter(nuclide_results.values())))
-    # create one profile per sample: profiles[i] holds sample ith full set of (distance, concentration) pairs at the chosen time
     profiles = [[] for _ in range(n_samples)]
     for (z, t), values in nuclide_results.items():
-        # skips anything not at the target time
         if t != actual_time_s:
             continue
-        # converts node position z into distance from the source
-        distance = abs(z - source_loc)
-        # for each sample's value at that node, if it's not None
         for sample_index, value in enumerate(values):
             if value is not None:
-                profiles[sample_index].append((distance, value))
+                profiles[sample_index].append((z - source_loc, value))
 
-    # extract data: each sample now has its own (distances_by_sample[i], concentrations_by_sample[i]) profile
-    distances_by_sample = []
+    positions_by_sample = []
     concentrations_by_sample = []
     for profile in profiles:
         profile.sort(key=lambda pair: pair[0])
-        distances_by_sample.append(np.array([d for d, _ in profile]))
+        positions_by_sample.append(np.array([p for p, _ in profile]))
         concentrations_by_sample.append(np.array([c for _, c in profile]))
 
-    common_max_distance = min(distances.max() for distances in distances_by_sample)
-    common_grid = np.linspace(0.0, common_max_distance, common_grid_points)
-
-    # interpolates every sample onto one shared distance grid spanning`[0, shortest sample's domain]`
+    # Only where every sample has nodes, so no sample is extrapolated.
+    common_grid = np.linspace(
+        max(positions[0] for positions in positions_by_sample),
+        min(positions[-1] for positions in positions_by_sample),
+        common_grid_points,
+    )
     on_common_grid = np.array(
         [
-            np.interp(common_grid, distances, concentrations)
-            for distances, concentrations in zip(
-                distances_by_sample, concentrations_by_sample
+            np.interp(common_grid, positions, concentrations)
+            for positions, concentrations in zip(
+                positions_by_sample, concentrations_by_sample
             )
         ]
     )

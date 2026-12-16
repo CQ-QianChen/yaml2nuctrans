@@ -126,6 +126,7 @@ def generate_ogsprj(
     _add_time_loop(
         model=model,
         sim_config=sim_config,
+        n_process_variables=len(nuclide_database.nuclide_names) + 1,  # and pressure
     )
 
     _add_chemical_system(
@@ -401,18 +402,20 @@ def _add_ogs_property(
 def _add_time_loop(
     model,
     sim_config,
+    n_process_variables,
 ) -> None:
     """Add OGS time-loop, time-stepping, and output settings."""
     processes = sim_config.sim_setup.timeloop.processes
     time_stepping = sim_config.sim_setup.timeloop.time_stepping
     output = sim_config.sim_setup.timeloop.output
+    relative_tolerances = processes.relative_tolerances or [1e-16] * n_process_variables
 
     model.time_loop.add_process(
         process="hc",
         nonlinear_solver_name=(processes.nonlinear_solver_name),
         convergence_type=processes.convergence_type,
         norm_type=processes.norm_type,
-        reltols=" ".join(map(str, processes.relative_tolerances)),
+        reltols=" ".join(map(str, relative_tolerances)),
         time_discretization=processes.time_discretization,
     )
 
@@ -547,6 +550,12 @@ def _add_pressure_conditions(model, meshes, sim_config) -> None:
             name="p_init",
             type="Constant",
             value=0.0,
+        )
+        model.process_variables.add_bc(
+            process_variable_name="pressure",
+            mesh=meshes.top,
+            type="Dirichlet",
+            parameter="p_init",
         )
         return
 
